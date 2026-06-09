@@ -1,0 +1,449 @@
+"""
+``af servers scheduler`` — block-driven flow scheduler entry point.
+
+Polls subtensor for new blocks; on each block tick calls
+``FlowScheduler.tick(block)`` which walks the 9-step flow:
+
+  task_ids refresh → champion validate → cold start → champion deploy
+  → champion samples wait → start battle → challenger samples wait
+  → decide → cleanup
+
+All state lives in ``system_config``; this process is restart-safe via
+deterministic re-derivation (sampler is seeded; Targon adopts existing
+workloads by naming convention).
+"""
+
+from __future__ import annotations
+
+import asyncio
+import os
+import signal
+from typing import Dict, List, Optional
+
+import click
+
+from affine.core.setup import logger, setup_logging
+from affine.database import close_client, init_client
+from affine.utils.subtensor import get_subtensor
+from affine.database.dao.miners import MinersDAO
+from affine.database.dao.sample_results import SampleResultsDAO
+from affine.database.dao.scores import ScoresDAO
+from affine.database.dao.score_snapshots import ScoreSnapshotsDAO
+from affine.database.dao.system_config import SystemConfigDAO
+
+from affine.src.scorer.challenger_queue import ChallengerQueue
+from affine.src.scorer.comparator import WindowComparator
+from affine.src.scorer.dao_adapters import (
+    MinersQueueAdapter,
+    SampleResultsAdapter,
+)
+from affine.src.scorer.sampler import WindowSampler
+from affine.src.scorer.weight_writer import WeightWriter
+from affine.src.scorer.window_state import (
+    StateStore,
+    SystemConfigKVAdapter,
+)
+
+from . import ssh as ssh_lifecycle
+from . import targon as targon_lifecycle
+from .flow import (
+    DeploymentStateInvalidatedError,
+    FlowConfig,
+    FlowScheduler,
+    NoSpareEndpoint,
+)
+
+
+NETUID = int(os.getenv("NETUID", "120"))
+SUBTENSOR_NETWORK = os.getenv("SUBTENSOR_NETWORK", "finney")
+TICK_INTERVAL_SEC = float(os.getenv("SCHEDULER_TICK_INTERVAL_SEC", "12"))
+ORPHAN_SWEEP_INTERVAL_SEC = int(
+    os.getenv("SCHEDULER_ORPHAN_SWEEP_INTERVAL_SEC", "600")
+)
+
+
+def _endpoint_matches_target(endpoint, target) -> bool:
+    return (
+        endpoint.assigned_uid == target.uid
+        and endpoint.assigned_hotkey == target.hotkey
+        and endpoint.assigned_model == target.model
+        and endpoint.assigned_revision == target.revision
+    )
+
+
+def _resolve_provider_kind(active: List[object]) -> tuple:
+    """Decide provider lifecycle from the active ``inference_endpoints``.
+
+    Returns ``(kind, ssh_active, targon_active)`` where ``kind`` is
+    ``"ssh"`` or ``"targon"``. Raises ``RuntimeError`` on:
+      - empty active list (no endpoints registered)
+      - mixed ssh+targon kinds (not yet supported)
+      - rows present but none of a known kind
+    """
+    if not active:
+        raise RuntimeError(
+            "no active inference endpoints registered; configure one with "
+            "`af db set-endpoint --kind ssh --ssh-url ssh://user@host[:port] ...` "
+            "or `--kind targon --targon-api-url https://...`"
+        )
+    ssh_active = [ep for ep in active if ep.kind == "ssh"]
+    targon_active = [ep for ep in active if ep.kind == "targon"]
+    if ssh_active and targon_active:
+        raise RuntimeError(
+            f"mixed-kind provider dispatch not yet supported "
+            f"(ssh={len(ssh_active)}, targon={len(targon_active)}); "
+            f"deactivate one kind in inference_endpoints"
+        )
+    if not (ssh_active or targon_active):
+        raise RuntimeError(
+            "inference_endpoints has rows but none are kind=ssh|targon; "
+            f"found kinds: {sorted({ep.kind for ep in active})}"
+        )
+    return ("ssh" if ssh_active else "targon", ssh_active, targon_active)
+
+
+def _select_ssh_endpoints(endpoints: List[object], target, *, role: str) -> List[object]:
+    """``endpoints[0]`` is the primary — champion + current challenger
+    time-share it. ``pre_challenger`` claims a free non-primary endpoint
+    or raises :exc:`NoSpareEndpoint`. Existing assignment for the same
+    miner is reused."""
+    if not endpoints:
+        raise RuntimeError("no active ssh endpoints")
+    matching = [ep for ep in endpoints if _endpoint_matches_target(ep, target)]
+    if matching:
+        return matching
+
+    primary = endpoints[0]
+    if role == "pre_challenger":
+        candidates = [
+            ep for ep in endpoints[1:] if ep.assigned_uid is None
+        ]
+        if not candidates:
+            raise NoSpareEndpoint(
+                f"no free non-primary ssh endpoint for pre_challenger "
+                f"target_uid={target.uid}"
+            )
+        return [candidates[0]]
+
+    return [primary]
+
+
+async def _deploy_ssh_target(
+    endpoints_dao,
+    ssh_configs: Dict[str, ssh_lifecycle.SSHConfig],
+    target,
+    *,
+    role: str = "active",
+):
+    endpoints = sorted(
+        await endpoints_dao.list_active(kind="ssh"),
+        key=lambda ep: ep.name,
+    )
+    selected = _select_ssh_endpoints(endpoints, target, role=role)
+    deployments = []
+    for ep in selected:
+        cfg = ssh_configs.get(ep.name) or ssh_lifecycle.SSHConfig.from_endpoint(ep)
+        deployment_id = cfg.deployment_id()
+        try:
+            result = await ssh_lifecycle.deploy(cfg, target)
+        except Exception as e:
+            try:
+                await endpoints_dao.clear_assignment(ep.name)
+            except Exception as clear_error:
+                logger.warning(
+                    f"scheduler: failed to clear assignment for ssh "
+                    f"endpoint={ep.name!r} after deploy failure: "
+                    f"{type(clear_error).__name__}: {clear_error}"
+                )
+            raise DeploymentStateInvalidatedError(
+                f"ssh deploy failed on endpoint={ep.name!r}; "
+                f"deployment_id={deployment_id!r} invalidated",
+                deployment_ids=[deployment_id],
+            ) from e
+        await endpoints_dao.set_assignment(
+            ep.name,
+            uid=target.uid,
+            hotkey=target.hotkey,
+            model=target.model,
+            revision=target.revision,
+            deployment_id=result.deployment_id,
+            base_url=result.base_url,
+            role=role,
+        )
+        deployments.append(
+            targon_lifecycle.MachineDeployment(
+                endpoint_name=ep.name,
+                deployment_id=result.deployment_id,
+                base_url=result.base_url,
+            )
+        )
+    primary = deployments[0]
+    return targon_lifecycle.DeployResult(
+        deployment_id=primary.deployment_id,
+        base_url=primary.base_url,
+        deployments=deployments,
+    )
+
+
+async def _run() -> None:
+    await init_client()
+
+    miners_dao = MinersDAO()
+    samples_dao = SampleResultsDAO()
+    scores_dao = ScoresDAO()
+    snapshots_dao = ScoreSnapshotsDAO()
+    config_dao = SystemConfigDAO()
+
+    kv_adapter = SystemConfigKVAdapter(config_dao, updated_by="scheduler")
+    state_store = StateStore(kv_adapter)
+
+    queue = ChallengerQueue(MinersQueueAdapter(miners_dao))
+    sampler = WindowSampler()
+    comparator = WindowComparator()
+    weight_writer = WeightWriter(scores_dao, snapshots_dao)
+    samples_adapter = SampleResultsAdapter(
+        dao=samples_dao, validator_hotkey="scheduler",
+    )
+
+    async def sample_count_fn(
+        hotkey: str, revision: str, env: str, task_ids: List[int],
+        refresh_block: int,
+    ) -> int:
+        return await samples_adapter.count_samples_for_tasks(
+            hotkey, revision, env, task_ids, refresh_block=refresh_block,
+        )
+
+    async def scores_reader(
+        hotkey: str, revision: str, env: str, task_ids: List[int],
+        refresh_block: int,
+    ) -> Dict[int, float]:
+        return await samples_adapter.read_scores_for_tasks(
+            hotkey, revision, env, task_ids, refresh_block=refresh_block,
+        )
+
+    async def list_valid_miners_fn():
+        return await miners_dao.get_valid_miners()
+
+    async def list_current_miners_fn():
+        return await miners_dao.get_all_miners()
+
+    # Provider dispatch is DB-driven: ``inference_endpoints`` rows determine
+    # which lifecycle (ssh/sglang via docker, or Targon API) the scheduler
+    # uses. ``ssh`` is single-instance — one model on the GPU host at a
+    # time; ``targon`` is multi-instance (independent deployments). The
+    # FlowConfig flag tells the flow to invalidate champion.deployment_id
+    # at the right moments for single-instance providers.
+    from affine.database.dao.inference_endpoints import InferenceEndpointsDAO
+    endpoints_dao = InferenceEndpointsDAO()
+    active = await endpoints_dao.list_active()
+    provider_kind, ssh_active, targon_active = _resolve_provider_kind(active)
+
+    if provider_kind == "ssh":
+        active = sorted(ssh_active, key=lambda ep: ep.name)
+        ssh_configs = {
+            ep.name: ssh_lifecycle.SSHConfig.from_endpoint(ep)
+            for ep in active
+        }
+        logger.info(
+            "scheduler: provider=ssh "
+            f"endpoints={[ep.name for ep in active]!r} "
+            "(from inference_endpoints table)"
+        )
+
+        async def deploy_fn(target, role: str = "active"):
+            return await _deploy_ssh_target(
+                endpoints_dao, ssh_configs, target, role=role,
+            )
+
+        async def _resolve_ssh_cfg(deployment_id):
+            """Find the (name, cfg) that owns ``deployment_id``.
+            ``ssh_configs`` is a startup snapshot; an endpoint added at
+            runtime (or one whose row was edited after start) won't be
+            there. Fall back to a live ``list_active`` so teardown can
+            still find a cfg to docker-rm + clear_assignment on."""
+            for name, cfg in ssh_configs.items():
+                if deployment_id == cfg.deployment_id():
+                    return name, cfg
+            try:
+                live = await endpoints_dao.list_active(kind="ssh")
+            except Exception as e:
+                logger.warning(
+                    f"scheduler: live endpoint lookup failed during "
+                    f"teardown_fn for deployment_id={deployment_id!r}: "
+                    f"{type(e).__name__}: {e}"
+                )
+                return None, None
+            for ep in live:
+                cfg = ssh_lifecycle.SSHConfig.from_endpoint(ep)
+                if deployment_id == cfg.deployment_id():
+                    ssh_configs[ep.name] = cfg  # cache for next time
+                    return ep.name, cfg
+            return None, None
+
+        async def teardown_fn(deployment_id):
+            if not deployment_id:
+                return
+            name, cfg = await _resolve_ssh_cfg(deployment_id)
+            if cfg is None:
+                # Endpoint no longer in inference_endpoints — either
+                # operator removed it after this miner was deployed,
+                # or this is a stale state record pointing at a host
+                # we no longer manage. Either way, nothing to docker-rm
+                # and no assignment row to clear.
+                logger.warning(
+                    f"scheduler: no ssh endpoint owns deployment_id="
+                    f"{deployment_id!r} (likely a removed endpoint); "
+                    f"skipping teardown"
+                )
+                return
+            # clear_assignment runs in finally so a transient ssh
+            # failure can't leave the endpoint's assigned_uid pointing
+            # at a dead miner — that would starve pre-deploy capacity
+            # on this endpoint until restart. The DB row tracks the
+            # scheduler's intent; the next deploy reconciles any
+            # container the host might still be running
+            # (``ssh_lifecycle.deploy`` is idempotent — ``docker rm -f``
+            # step at the top).
+            try:
+                await ssh_lifecycle.teardown(cfg, deployment_id)
+            finally:
+                await endpoints_dao.clear_assignment(name)
+
+        async def list_active_ssh_endpoint_names():
+            return {
+                ep.name for ep in await endpoints_dao.list_active(kind="ssh")
+            }
+
+        # SSH primary always time-shares champion + current challenger,
+        # so the flag is True regardless of endpoint count.
+        flow_config = FlowConfig(single_instance_provider=True)
+        targon_client = None
+        logger.info(
+            "scheduler: ssh control plane → "
+            + ", ".join(f"{cfg.host}:{cfg.port}" for cfg in ssh_configs.values())
+        )
+    else:
+        # Targon endpoints in inference_endpoints provide the API URL;
+        # API_KEY stays in env (secret material doesn't belong in DB).
+        # Multiple active Targon endpoints aren't currently shareded across
+        # — flow uses the first one for the workload create/delete API.
+        from affine.core.providers.targon_client import TargonClient
+        targon_active = sorted(targon_active, key=lambda ep: ep.name)
+        primary = targon_active[0]
+        targon_client = TargonClient(api_url=primary.targon_api_url)
+        if len(targon_active) > 1:
+            extra = [ep.name for ep in targon_active[1:]]
+            logger.warning(
+                f"scheduler: provider=targon using endpoint={primary.name!r} "
+                f"({primary.targon_api_url}); additional endpoints "
+                f"{extra} are not yet sharded into deployment dispatch."
+            )
+
+        async def deploy_fn(target, role: str = "active"):
+            return await targon_lifecycle.deploy(targon_client, target)
+
+        async def teardown_fn(deployment_id):
+            await targon_lifecycle.teardown(targon_client, deployment_id)
+
+        list_active_ssh_endpoint_names = None
+        flow_config = FlowConfig()
+        logger.info(
+            f"scheduler: provider=targon endpoint={primary.name!r} "
+            f"api_url={primary.targon_api_url!r}"
+        )
+
+    scheduler = FlowScheduler(
+        config=flow_config,
+        state=state_store,
+        queue=queue,
+        sampler=sampler,
+        comparator=comparator,
+        weight_writer=weight_writer,
+        deploy_fn=deploy_fn,
+        teardown_fn=teardown_fn,
+        sample_count_fn=sample_count_fn,
+        scores_reader=scores_reader,
+        list_valid_miners_fn=list_valid_miners_fn,
+        list_current_miners_fn=list_current_miners_fn,
+        list_active_endpoint_names_fn=list_active_ssh_endpoint_names,
+    )
+
+    stop_event = asyncio.Event()
+    loop = asyncio.get_running_loop()
+    for sig in (signal.SIGINT, signal.SIGTERM):
+        try:
+            loop.add_signal_handler(sig, stop_event.set)
+        except (NotImplementedError, RuntimeError):
+            pass
+
+    # Use the project's async-safe SubtensorWrapper (re-connects on failure).
+    # Hard-coding ``bittensor.subtensor`` (sync) doesn't exist on the version
+    # of bittensor shipped in the deploy image.
+    subtensor = await get_subtensor()
+    logger.info(f"scheduler started: netuid={NETUID}")
+
+    last_block: Optional[int] = None
+    last_orphan_sweep = 0.0
+    try:
+        while not stop_event.is_set():
+            try:
+                block = await subtensor.get_current_block()
+            except Exception as e:
+                logger.warning(f"scheduler: get_current_block raised: {e}")
+                await asyncio.sleep(TICK_INTERVAL_SEC)
+                continue
+
+            if block != last_block:
+                last_block = block
+                try:
+                    await scheduler.tick(block)
+                except Exception as e:
+                    logger.error(
+                        f"scheduler.tick({block}) raised: "
+                        f"{type(e).__name__}: {e}", exc_info=True,
+                    )
+
+            now = asyncio.get_event_loop().time()
+            if (
+                targon_client is not None
+                and now - last_orphan_sweep >= ORPHAN_SWEEP_INTERVAL_SEC
+            ):
+                last_orphan_sweep = now
+                try:
+                    await _orphan_sweep_tick(state_store, targon_client)
+                except Exception as e:
+                    logger.warning(f"scheduler orphan_sweep raised: {e}")
+
+            try:
+                await asyncio.wait_for(
+                    stop_event.wait(), timeout=TICK_INTERVAL_SEC,
+                )
+            except asyncio.TimeoutError:
+                pass
+    finally:
+        await close_client()
+
+
+async def _orphan_sweep_tick(state_store, targon_client) -> None:
+    """Collect known deployment_ids (champion + in-flight battle) and ask
+    Targon to drop any affine-prefixed workload outside the known set."""
+    known = set()
+    champ = await state_store.get_champion()
+    if champ and champ.deployment_id:
+        known.add(champ.deployment_id)
+    battle = await state_store.get_battle()
+    if battle and battle.deployment_id:
+        known.add(battle.deployment_id)
+    await targon_lifecycle.orphan_sweep(targon_client, known)
+
+
+@click.command()
+@click.option("-v", "--verbose", count=True, default=1)
+def main(verbose: int) -> None:
+    """Run the flow scheduler service."""
+    setup_logging(verbosity=verbose, component="scheduler")
+    asyncio.run(_run())
+
+
+if __name__ == "__main__":
+    main()
